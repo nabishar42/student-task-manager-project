@@ -1,6 +1,6 @@
 from flask_wtf import FlaskForm
 from wtforms import StringField, PasswordField, TextAreaField, SelectField, DateField, BooleanField, SubmitField
-from wtforms.validators import DataRequired, Email, Length, EqualTo, ValidationError, Optional
+from wtforms.validators import DataRequired, Email, Length, EqualTo, ValidationError, Optional, Regexp
 
 
 class RegisterForm(FlaskForm):
@@ -31,5 +31,15 @@ class TaskForm(FlaskForm):
 
 class CategoryForm(FlaskForm):
     name = StringField("Category Name", validators=[DataRequired(), Length(max=50)])
-    color = StringField("Color", validators=[Optional()])
+    # The <input type="color"> widget always sends a well-formed #rrggbb
+    # value, but that's only a client-side convention -- a raw POST request
+    # (curl, a bot, a modified request) can put anything here. Enforce the
+    # format server-side too rather than trusting the input type.
+    color = StringField(
+        "Color",
+        validators=[
+            Optional(),
+            Regexp(r"^#[0-9A-Fa-f]{6}$", message="Color must be a valid hex code, e.g. #6366f1."),
+        ],
+    )
     submit = SubmitField("Add Category")

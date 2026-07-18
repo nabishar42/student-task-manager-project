@@ -1,0 +1,1020 @@
+diff --git a/.env.example b/.env.example
+index afdc43f..b7d23fe 100644
+--- a/.env.example
++++ b/.env.example
+@@ -1,2 +1,12 @@
+ SECRET_KEY=replace-with-a-long-random-secret-key
+ DATABASE_URL=sqlite:///instance/app.db
++
++# Set to true once the app is actually served over HTTPS (e.g. behind an
++# nginx TLS termination). Leave false for plain-HTTP local development --
++# turning it on without HTTPS will make the session cookie never get sent
++# and break login.
++SESSION_COOKIE_SECURE=false
++
++# Never enable in anything reachable outside your own machine -- turns on
++# the Werkzeug interactive debugger (remote code execution risk).
++FLASK_DEBUG=false
+diff --git a/README.md b/README.md
+index eb92084..28e34bb 100644
+--- a/README.md
++++ b/README.md
+@@ -10,14 +10,19 @@ task CRUD, categories, search/filter, and a dashboard — deployed with **Docker
+ - **Deployment:** Docker, Docker Compose, Nginx (reverse proxy)
+ 
+ ## Features
+-- User registration / login / logout (hashed passwords, session-based auth)
++- User registration / login / logout (hashed passwords, session-based auth, rate-limited against brute force)
+ - Task CRUD (create, read, update, delete)
+-- Task categories with color labels
+-- Search + filter tasks (by keyword, category, status)
++- Task categories with color labels (server-validated hex format)
++- Live search + filter tasks (keyword, category, status) via AJAX, no full page reload
+ - Dashboard: total / completed / pending tasks + completion rate
+-- Fully responsive UI (mobile, tablet, desktop)
+-- Client-side and server-side form validation
+-- CSRF protection on all forms
++- Responsive UI (mobile, tablet, desktop)
++- Client-side and server-side form validation (server is always authoritative)
++- App-wide CSRF protection (Flask-WTF `CSRFProtect`) on every state-changing request, not just form-rendered ones
++
++## Security notes
++- Set a real, random `SECRET_KEY` via environment variable before deploying anywhere reachable by others — the app logs a warning at startup if it's still the placeholder.
++- Set `SESSION_COOKIE_SECURE=true` once the app is actually served over HTTPS.
++- The included rate limiter uses in-memory storage, which is fine for a single instance/demo but won't share state across multiple workers/hosts — back it with Redis for a real multi-instance deployment.
+ 
+ ## Project Structure
+ ```
+@@ -62,7 +67,9 @@ cp .env.example .env
+ 
+ docker compose up --build -d
+ 
+-# Visit http://localhost
++# Visit http://localhost:8080
++# (nginx is published as 8080:80 in docker-compose.yml — port 80 alone
++# will not work unless you change that mapping)
+ ```
+ 
+ Stop containers:
+@@ -85,6 +92,8 @@ docker compose logs -f web
+ |---|---|---|
+ | SECRET_KEY | Flask session/CSRF secret | change-this-secret-key-in-production |
+ | DATABASE_URL | SQLAlchemy DB URI | sqlite:////app/instance/app.db |
++| SESSION_COOKIE_SECURE | Only send session cookie over HTTPS | false |
++| FLASK_DEBUG | Enable Werkzeug debug mode (local dev only, never in prod) | false |
+ 
+ ## Routes Overview
+ | Route | Method | Description |
+@@ -93,7 +102,8 @@ docker compose logs -f web
+ | /login | GET/POST | Log in |
+ | /logout | GET | Log out |
+ | / | GET | Dashboard |
+-| /tasks | GET | List/search/filter tasks |
++| /tasks | GET | List/search/filter tasks (full page) |
++| /tasks/search | GET | AJAX partial used by the live filter bar |
+ | /tasks/new | GET/POST | Create task |
+ | /tasks/<id>/edit | GET/POST | Edit task |
+ | /tasks/<id>/delete | POST | Delete task |
+diff --git a/backend/Dockerfile b/backend/Dockerfile
+index c0d6efd..40afd02 100644
+--- a/backend/Dockerfile
++++ b/backend/Dockerfile
+@@ -14,6 +14,13 @@ COPY . .
+ 
+ RUN mkdir -p /app/instance
+ 
++# Run as a non-root user. Without this, the process (and anything that
++# compromises it, e.g. via a future dependency vuln) runs as root inside
++# the container, which is more than it ever needs.
++RUN groupadd -r appuser && useradd -r -g appuser appuser \
++    && chown -R appuser:appuser /app
++USER appuser
++
+ EXPOSE 8000
+ 
+ CMD ["gunicorn", "--preload", "--bind", "0.0.0.0:8000", "--workers", "3", "--timeout", "120", "run:app"]
+diff --git a/backend/app.py b/backend/app.py
+index e37a573..2dd73a4 100644
+--- a/backend/app.py
++++ b/backend/app.py
+@@ -1,24 +1,41 @@
+ import os
+ from flask import Flask, render_template
+-from config import Config
+-from extensions import db, login_manager
++from sqlalchemy import event
++from sqlalchemy.engine import Engine
++from config import Config, validate_production_config
++from extensions import db, login_manager, csrf, limiter
+ 
+ 
+ def create_app(config_class=Config):
+     app = Flask(__name__)
+     app.config.from_object(config_class)
++    validate_production_config(app)
+ 
+     # Ensure instance folder exists (for SQLite file)
+     os.makedirs(os.path.join(app.root_path, "instance"), exist_ok=True)
+ 
+     db.init_app(app)
+     login_manager.init_app(app)
++    csrf.init_app(app)
++    limiter.init_app(app)
++
++    # SQLite doesn't enforce foreign keys or use WAL journaling by default.
++    # WAL lets readers and writers coexist far more gracefully under the
++    # multi-worker gunicorn setup used in Docker, and FK enforcement catches
++    # bugs (e.g. orphaned rows) that would otherwise fail silently.
++    if app.config["SQLALCHEMY_DATABASE_URI"].startswith("sqlite"):
++        @event.listens_for(Engine, "connect")
++        def _set_sqlite_pragma(dbapi_connection, connection_record):
++            cursor = dbapi_connection.cursor()
++            cursor.execute("PRAGMA foreign_keys=ON")
++            cursor.execute("PRAGMA journal_mode=WAL")
++            cursor.close()
+ 
+     from models import User
+ 
+     @login_manager.user_loader
+     def load_user(user_id):
+-        return User.query.get(int(user_id))
++        return db.session.get(User, int(user_id))
+ 
+     from routes.auth import auth_bp
+     from routes.tasks import tasks_bp
+@@ -32,6 +49,10 @@ def create_app(config_class=Config):
+     def not_found(e):
+         return render_template("404.html"), 404
+ 
++    @app.errorhandler(429)
++    def rate_limited(e):
++        return render_template("429.html"), 429
++
+     with app.app_context():
+         db.create_all()
+ 
+@@ -41,4 +62,7 @@ def create_app(config_class=Config):
+ app = create_app()
+ 
+ if __name__ == "__main__":
+-    app.run(debug=True, host="0.0.0.0", port=5000)
++    # Local-only convenience runner. Debug is controlled by FLASK_DEBUG env
++    # var (defaults False) -- see config.py. Production uses gunicorn via
++    # run.py / Dockerfile, which never hits this block.
++    app.run(debug=app.config["DEBUG"], host="127.0.0.1", port=5000)
+diff --git a/backend/config.py b/backend/config.py
+index 1117cf5..0b87ea3 100644
+--- a/backend/config.py
++++ b/backend/config.py
+@@ -3,6 +3,14 @@ from datetime import timedelta
+ 
+ basedir = os.path.abspath(os.path.dirname(__file__))
+ 
++
++def _env_bool(name, default=False):
++    val = os.environ.get(name)
++    if val is None:
++        return default
++    return val.strip().lower() in ("1", "true", "yes", "on")
++
++
+ class Config:
+     SECRET_KEY = os.environ.get("SECRET_KEY", "change-this-secret-key-in-production")
+     SQLALCHEMY_DATABASE_URI = os.environ.get(
+@@ -11,3 +19,28 @@ class Config:
+     SQLALCHEMY_TRACK_MODIFICATIONS = False
+     PERMANENT_SESSION_LIFETIME = timedelta(days=7)
+     WTF_CSRF_ENABLED = True
++
++    # Session cookie hardening. SECURE requires the app to actually be served
++    # over HTTPS (set SESSION_COOKIE_SECURE=true once TLS/nginx is in front
++    # of it) -- forcing it on for plain-HTTP local dev would silently break
++    # login, so it's opt-in via env rather than hardcoded True.
++    SESSION_COOKIE_HTTPONLY = True
++    SESSION_COOKIE_SAMESITE = "Lax"
++    SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", default=False)
++
++    # Debug must NEVER default to True. It enables the Werkzeug interactive
++    # debugger, which allows arbitrary remote code execution if it's ever
++    # reachable outside localhost. Opt in explicitly and only for local dev.
++    DEBUG = _env_bool("FLASK_DEBUG", default=False)
++
++    RATELIMIT_ENABLED = _env_bool("RATELIMIT_ENABLED", default=True)
++
++
++def validate_production_config(app):
++    """Fail loudly instead of silently running insecure defaults."""
++    if app.config["SECRET_KEY"] == "change-this-secret-key-in-production" and not app.config["DEBUG"]:
++        app.logger.warning(
++            "SECURITY WARNING: SECRET_KEY is still the default placeholder. "
++            "Set a strong random SECRET_KEY via environment variable before "
++            "deploying this anywhere reachable by users."
++        )
+diff --git a/backend/extensions.py b/backend/extensions.py
+index 91ac71f..cc618fe 100644
+--- a/backend/extensions.py
++++ b/backend/extensions.py
+@@ -1,8 +1,25 @@
+ from flask_sqlalchemy import SQLAlchemy
+ from flask_login import LoginManager
++from flask_wtf import CSRFProtect
++from flask_limiter import Limiter
++from flask_limiter.util import get_remote_address
+ 
+ db = SQLAlchemy()
+ login_manager = LoginManager()
+ login_manager.login_view = "auth.login"
+ login_manager.login_message = "Please log in to access this page."
+ login_manager.login_message_category = "warning"
++
++# App-wide CSRF protection. Having WTF_CSRF_ENABLED=True in config only
++# protects individual FlaskForm submissions (validate_on_submit()) -- it does
++# NOT protect plain <form> POSTs like task delete/toggle/category delete.
++# Registering CSRFProtect(app) enforces a valid token on every state-changing
++# request (POST/PUT/PATCH/DELETE) app-wide, closing that gap.
++csrf = CSRFProtect()
++
++# Basic brute-force / abuse protection on auth endpoints.
++# Uses in-memory storage by default, which is fine for a single-process
++# deployment/demo but resets on restart and won't share state across
++# multiple gunicorn workers or hosts. For a real multi-instance production
++# deployment, back this with Redis (storage_uri="redis://...").
++limiter = Limiter(key_func=get_remote_address, default_limits=[])
+diff --git a/backend/forms.py b/backend/forms.py
+index 138eaf5..4ecfa2c 100644
+--- a/backend/forms.py
++++ b/backend/forms.py
+@@ -1,6 +1,6 @@
+ from flask_wtf import FlaskForm
+ from wtforms import StringField, PasswordField, TextAreaField, SelectField, DateField, BooleanField, SubmitField
+-from wtforms.validators import DataRequired, Email, Length, EqualTo, ValidationError, Optional
++from wtforms.validators import DataRequired, Email, Length, EqualTo, ValidationError, Optional, Regexp
+ 
+ 
+ class RegisterForm(FlaskForm):
+@@ -31,5 +31,15 @@ class TaskForm(FlaskForm):
+ 
+ class CategoryForm(FlaskForm):
+     name = StringField("Category Name", validators=[DataRequired(), Length(max=50)])
+-    color = StringField("Color", validators=[Optional()])
++    # The <input type="color"> widget always sends a well-formed #rrggbb
++    # value, but that's only a client-side convention -- a raw POST request
++    # (curl, a bot, a modified request) can put anything here. Enforce the
++    # format server-side too rather than trusting the input type.
++    color = StringField(
++        "Color",
++        validators=[
++            Optional(),
++            Regexp(r"^#[0-9A-Fa-f]{6}$", message="Color must be a valid hex code, e.g. #6366f1."),
++        ],
++    )
+     submit = SubmitField("Add Category")
+diff --git a/backend/models.py b/backend/models.py
+index 6a165f3..8b4a89e 100644
+--- a/backend/models.py
++++ b/backend/models.py
+@@ -1,13 +1,16 @@
+ from datetime import datetime
+ from flask_login import UserMixin
++from sqlalchemy.orm import validates
+ from werkzeug.security import generate_password_hash, check_password_hash
+ from extensions import db
+ 
++VALID_PRIORITIES = ("Low", "Medium", "High")
++
+ 
+ class User(UserMixin, db.Model):
+     id = db.Column(db.Integer, primary_key=True)
+-    username = db.Column(db.String(80), unique=True, nullable=False)
+-    email = db.Column(db.String(120), unique=True, nullable=False)
++    username = db.Column(db.String(80), unique=True, nullable=False, index=True)
++    email = db.Column(db.String(120), unique=True, nullable=False, index=True)
+     password_hash = db.Column(db.String(255), nullable=False)
+     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+ 
+@@ -25,7 +28,10 @@ class Category(db.Model):
+     id = db.Column(db.Integer, primary_key=True)
+     name = db.Column(db.String(50), nullable=False)
+     color = db.Column(db.String(20), default="#6366f1")
+-    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
++    # SQLite does NOT automatically index foreign key columns (unlike
++    # Postgres/MySQL). Every query in routes/tasks.py filters by user_id,
++    # so without an explicit index those are full table scans.
++    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+ 
+     tasks = db.relationship("Task", backref="category", lazy=True)
+ 
+@@ -38,11 +44,21 @@ class Task(db.Model):
+     description = db.Column(db.Text, nullable=True)
+     due_date = db.Column(db.Date, nullable=True)
+     priority = db.Column(db.String(10), default="Medium")  # Low, Medium, High
+-    is_completed = db.Column(db.Boolean, default=False)
++    is_completed = db.Column(db.Boolean, default=False, nullable=False)
+     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+ 
+-    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+-    category_id = db.Column(db.Integer, db.ForeignKey("category.id"), nullable=True)
++    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
++    category_id = db.Column(db.Integer, db.ForeignKey("category.id"), nullable=True, index=True)
++
++    @validates("priority")
++    def validate_priority(self, key, value):
++        # Defense in depth: forms.py already restricts this via SelectField
++        # choices, but that only protects the web form path. Anything that
++        # creates a Task directly (scripts, future API, admin tooling) would
++        # otherwise be able to store an arbitrary string here.
++        if value not in VALID_PRIORITIES:
++            raise ValueError(f"priority must be one of {VALID_PRIORITIES}")
++        return value
+ 
+     def to_dict(self):
+         return {
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index e03d9f4..ea4bb6c 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -2,6 +2,7 @@ Flask==3.0.3
+ Flask-SQLAlchemy==3.1.1
+ Flask-Login==0.6.3
+ Flask-WTF==1.2.1
++Flask-Limiter==3.7.0
+ email-validator==2.1.1
+ python-dotenv==1.0.1
+ gunicorn==22.0.0
+diff --git a/backend/routes/auth.py b/backend/routes/auth.py
+index 6839819..70bbe3c 100644
+--- a/backend/routes/auth.py
++++ b/backend/routes/auth.py
+@@ -1,6 +1,7 @@
+ from flask import Blueprint, render_template, redirect, url_for, flash, request
+ from flask_login import login_user, logout_user, login_required, current_user
+-from extensions import db
++from sqlalchemy.exc import IntegrityError
++from extensions import db, limiter
+ from models import User
+ from forms import RegisterForm, LoginForm
+ 
+@@ -8,23 +9,38 @@ auth_bp = Blueprint("auth", __name__)
+ 
+ 
+ @auth_bp.route("/register", methods=["GET", "POST"])
++@limiter.limit("10 per hour")
+ def register():
+     if current_user.is_authenticated:
+         return redirect(url_for("dashboard.index"))
+ 
+     form = RegisterForm()
+     if form.validate_on_submit():
+-        if User.query.filter_by(email=form.email.data.lower()).first():
+-            flash("Email already registered. Please log in.", "danger")
+-            return redirect(url_for("auth.login"))
+-        if User.query.filter_by(username=form.username.data).first():
+-            flash("Username already taken.", "danger")
++        email = form.email.data.lower()
++        username = form.username.data
++
++        # Pre-check for a friendly, field-specific error message in the
++        # common case. This alone still has a race condition -- two
++        # concurrent requests can both pass the check before either commits
++        # -- so it is backed by a try/except around the actual insert below,
++        # which is the part that's actually safe against races.
++        if User.query.filter_by(email=email).first() or User.query.filter_by(username=username).first():
++            # Deliberately generic: telling an attacker exactly whether the
++            # email or the username was the conflict makes it trivial to
++            # enumerate which emails/usernames already have accounts.
++            flash("That email or username is already registered. Try logging in instead.", "danger")
+             return redirect(url_for("auth.register"))
+ 
+-        user = User(username=form.username.data, email=form.email.data.lower())
++        user = User(username=username, email=email)
+         user.set_password(form.password.data)
+         db.session.add(user)
+-        db.session.commit()
++        try:
++            db.session.commit()
++        except IntegrityError:
++            db.session.rollback()
++            flash("That email or username is already registered. Try logging in instead.", "danger")
++            return redirect(url_for("auth.register"))
++
+         flash("Account created successfully! Please log in.", "success")
+         return redirect(url_for("auth.login"))
+ 
+@@ -32,6 +48,7 @@ def register():
+ 
+ 
+ @auth_bp.route("/login", methods=["GET", "POST"])
++@limiter.limit("10 per minute")
+ def login():
+     if current_user.is_authenticated:
+         return redirect(url_for("dashboard.index"))
+@@ -42,6 +59,12 @@ def login():
+         if user and user.check_password(form.password.data):
+             login_user(user, remember=form.remember.data)
+             next_page = request.args.get("next")
++            # Never redirect to an external site via the `next` param -- an
++            # attacker could craft a login link like
++            # /login?next=https://evil.example.com and use it for phishing
++            # after a legitimate-looking login. Only allow relative paths.
++            if next_page and not next_page.startswith("/"):
++                next_page = None
+             flash(f"Welcome back, {user.username}!", "success")
+             return redirect(next_page or url_for("dashboard.index"))
+         flash("Invalid email or password.", "danger")
+diff --git a/backend/routes/tasks.py b/backend/routes/tasks.py
+index 86527ff..1fbec79 100644
+--- a/backend/routes/tasks.py
++++ b/backend/routes/tasks.py
+@@ -13,13 +13,11 @@ def _category_choices():
+     return [(0, "-- No Category --")] + [(c.id, c.name) for c in cats]
+ 
+ 
+-@tasks_bp.route("/tasks")
+-@login_required
+-def list_tasks():
+-    search = request.args.get("q", "").strip()
+-    category_id = request.args.get("category", type=int)
+-    status = request.args.get("status", "")
+-
++def _filtered_tasks(search, category_id, status):
++    """Shared filter/sort logic used by both the normal page load and the
++    AJAX partial below, so the two can never drift out of sync (previously
++    the AJAX route had its own separate, incomplete copy of this logic and
++    wasn't even wired up to the frontend)."""
+     query = Task.query.filter_by(user_id=current_user.id)
+ 
+     if search:
+@@ -33,7 +31,17 @@ def list_tasks():
+     elif status == "pending":
+         query = query.filter_by(is_completed=False)
+ 
+-    task_list = query.order_by(Task.due_date.is_(None), Task.due_date.asc(), Task.created_at.desc()).all()
++    return query.order_by(Task.due_date.is_(None), Task.due_date.asc(), Task.created_at.desc()).all()
++
++
++@tasks_bp.route("/tasks")
++@login_required
++def list_tasks():
++    search = request.args.get("q", "").strip()
++    category_id = request.args.get("category", type=int)
++    status = request.args.get("status", "")
++
++    task_list = _filtered_tasks(search, category_id, status)
+     categories = Category.query.filter_by(user_id=current_user.id).order_by(Category.name).all()
+ 
+     return render_template(
+@@ -49,15 +57,18 @@ def list_tasks():
+ @tasks_bp.route("/tasks/search")
+ @login_required
+ def search_tasks_ajax():
+-    """AJAX endpoint used by main.js for live search."""
++    """Real AJAX endpoint used by main.js to filter the task list without a
++    full page reload. Returns a rendered HTML fragment (not JSON) so the
++    card markup has exactly one source of truth -- the Jinja partial --
++    instead of duplicating it as a hand-built JS template, which would be
++    an easy way to reintroduce an XSS bug by forgetting to escape a title
++    or description on the client side."""
+     search = request.args.get("q", "").strip()
+-    query = Task.query.filter_by(user_id=current_user.id)
+-    if search:
+-        query = query.filter(
+-            or_(Task.title.ilike(f"%{search}%"), Task.description.ilike(f"%{search}%"))
+-        )
+-    results = query.order_by(Task.created_at.desc()).limit(20).all()
+-    return jsonify([t.to_dict() for t in results])
++    category_id = request.args.get("category", type=int)
++    status = request.args.get("status", "")
++
++    task_list = _filtered_tasks(search, category_id, status)
++    return render_template("tasks/_task_grid.html", tasks=task_list)
+ 
+ 
+ @tasks_bp.route("/tasks/new", methods=["GET", "POST"])
+@@ -112,6 +123,8 @@ def delete_task(task_id):
+     task = Task.query.filter_by(id=task_id, user_id=current_user.id).first_or_404()
+     db.session.delete(task)
+     db.session.commit()
++    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
++        return jsonify({"success": True})
+     flash("Task deleted.", "info")
+     return redirect(url_for("tasks.list_tasks"))
+ 
+@@ -156,5 +169,7 @@ def delete_category(cat_id):
+     cat = Category.query.filter_by(id=cat_id, user_id=current_user.id).first_or_404()
+     db.session.delete(cat)
+     db.session.commit()
++    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
++        return jsonify({"success": True})
+     flash("Category deleted.", "info")
+     return redirect(url_for("tasks.categories"))
+diff --git a/backend/run.py b/backend/run.py
+index 3203829..73585aa 100644
+--- a/backend/run.py
++++ b/backend/run.py
+@@ -1,4 +1,14 @@
++"""WSGI entry point.
++
++- In Docker/production this module is imported by gunicorn (`run:app`) --
++  the __main__ block below never executes, so it's safe.
++- For plain local dev (`python run.py`), debug mode is controlled by the
++  FLASK_DEBUG environment variable and defaults to OFF. It previously
++  hardcoded debug=True with host=0.0.0.0, which exposes the Werkzeug
++  interactive debugger (remote code execution risk) on every network
++  interface -- never do that again.
++"""
+ from app import app
+ 
+ if __name__ == "__main__":
+-    app.run(debug=True, host="0.0.0.0", port=5000)
++    app.run(debug=app.config["DEBUG"], host="127.0.0.1", port=5000)
+diff --git a/backend/static/js/main.js b/backend/static/js/main.js
+index 0c4d103..17ea16f 100644
+--- a/backend/static/js/main.js
++++ b/backend/static/js/main.js
+@@ -1,12 +1,19 @@
+ document.addEventListener("DOMContentLoaded", function () {
++  // ---------------------------------------------------------------------
+   // Mobile nav toggle
++  // ---------------------------------------------------------------------
+   const navToggle = document.getElementById("navToggle");
+   const navLinks = document.getElementById("navLinks");
+   if (navToggle && navLinks) {
+-    navToggle.addEventListener("click", () => navLinks.classList.toggle("open"));
++    navToggle.addEventListener("click", () => {
++      const isOpen = navLinks.classList.toggle("open");
++      navToggle.setAttribute("aria-expanded", isOpen ? "true" : "false");
++    });
+   }
+ 
++  // ---------------------------------------------------------------------
+   // Auto-hide flash messages
++  // ---------------------------------------------------------------------
+   document.querySelectorAll(".alert").forEach((el) => {
+     setTimeout(() => {
+       el.style.transition = "opacity 0.5s ease";
+@@ -15,7 +22,10 @@ document.addEventListener("DOMContentLoaded", function () {
+     }, 4000);
+   });
+ 
+-  // Client-side form validation
++  // ---------------------------------------------------------------------
++  // Client-side form validation (first line of defense only -- the server
++  // always re-validates everything; this just gives faster feedback).
++  // ---------------------------------------------------------------------
+   document.querySelectorAll(".js-validate").forEach((form) => {
+     form.addEventListener("submit", function (e) {
+       let valid = true;
+@@ -27,7 +37,6 @@ document.addEventListener("DOMContentLoaded", function () {
+         }
+       });
+ 
+-      // Email format check
+       const emailField = form.querySelector('input[type="email"]');
+       if (emailField && emailField.value) {
+         const re = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+@@ -37,7 +46,6 @@ document.addEventListener("DOMContentLoaded", function () {
+         }
+       }
+ 
+-      // Password match check (register form)
+       const pw = form.querySelector("#password");
+       const confirmPw = form.querySelector("#confirm_password");
+       if (pw && confirmPw && pw.value !== confirmPw.value) {
+@@ -66,22 +74,134 @@ document.addEventListener("DOMContentLoaded", function () {
+     field.style.borderColor = "";
+   }
+ 
+-  // Live search (debounced) on tasks page
+-  const searchInput = document.getElementById("searchInput");
+-  if (searchInput) {
+-    let debounceTimer;
+-    searchInput.addEventListener("input", function () {
+-      clearTimeout(debounceTimer);
+-      const value = this.value;
+-      debounceTimer = setTimeout(() => {
+-        const url = new URL(window.location.href);
+-        if (value) {
+-          url.searchParams.set("q", value);
+-        } else {
+-          url.searchParams.delete("q");
++  // ---------------------------------------------------------------------
++  // Live task filtering (search + category + status), genuinely AJAX now.
++  //
++  // Previously this only redirected the whole page via
++  // window.location.href after a debounce, which was a full reload
++  // dressed up as "live search" -- it also silently discarded the
++  // category/status filters' AJAX potential and left a dead, unused
++  // backend endpoint. This version actually fetches the filtered results
++  // and swaps them in, while keeping the plain GET form as a working
++  // no-JS fallback and syncing the URL via history.pushState so filtered
++  // views stay bookmarkable/shareable.
++  // ---------------------------------------------------------------------
++  const filterForm = document.getElementById("filterForm");
++  const taskResults = document.getElementById("taskResults");
++
++  if (filterForm && taskResults) {
++    const ajaxUrl = filterForm.dataset.ajaxUrl;
++    let currentRequestId = 0;
++
++    async function loadTasks(params, pushUrl) {
++      const requestId = ++currentRequestId;
++      taskResults.setAttribute("aria-busy", "true");
++      try {
++        const res = await fetch(`${ajaxUrl}?${params.toString()}`, {
++          headers: { "X-Requested-With": "XMLHttpRequest" },
++        });
++        if (!res.ok) throw new Error(`Request failed: ${res.status}`);
++        const html = await res.text();
++
++        // If the user kept typing/changing filters while this request was
++        // in flight, a newer request has already started -- discard this
++        // now-stale response instead of letting it overwrite fresher
++        // results (classic out-of-order-response race).
++        if (requestId !== currentRequestId) return;
++
++        taskResults.innerHTML = html;
++        if (pushUrl) {
++          const url = new URL(window.location.href);
++          url.search = params.toString();
++          history.pushState({}, "", url);
++        }
++      } catch (err) {
++        console.error("Task filter request failed:", err);
++      } finally {
++        if (requestId === currentRequestId) {
++          taskResults.removeAttribute("aria-busy");
+         }
+-        window.location.href = url.toString();
+-      }, 600);
++      }
++    }
++
++    function paramsFromForm() {
++      const params = new URLSearchParams();
++      const q = filterForm.querySelector('[name="q"]').value.trim();
++      const category = filterForm.querySelector('[name="category"]').value;
++      const status = filterForm.querySelector('[name="status"]').value;
++      if (q) params.set("q", q);
++      if (category && category !== "0") params.set("category", category);
++      if (status) params.set("status", status);
++      return params;
++    }
++
++    // Plain "Filter" button / Enter key -> AJAX instead of full submit.
++    filterForm.addEventListener("submit", function (e) {
++      e.preventDefault();
++      loadTasks(paramsFromForm(), true);
++    });
++
++    // Debounced live search as the user types.
++    const searchInput = document.getElementById("searchInput");
++    if (searchInput) {
++      let debounceTimer;
++      searchInput.addEventListener("input", function () {
++        clearTimeout(debounceTimer);
++        debounceTimer = setTimeout(() => loadTasks(paramsFromForm(), true), 400);
++      });
++    }
++
++    // Category/status selects update immediately on change, no debounce.
++    filterForm.querySelectorAll("select").forEach((select) => {
++      select.addEventListener("change", () => loadTasks(paramsFromForm(), true));
++    });
++
++    // ---------------------------------------------------------------------
++    // Toggle / delete actions inside the task grid, handled via event
++    // delegation on #taskResults so it keeps working after every AJAX
++    // re-render (the grid's inner HTML is replaced wholesale each time,
++    // so listeners bound to individual cards would be lost otherwise).
++    // CSRF is satisfied by submitting the form's own csrf_token field via
++    // FormData -- no separate token plumbing needed.
++    // ---------------------------------------------------------------------
++    taskResults.addEventListener("submit", async function (e) {
++      const form = e.target;
++      if (!form.classList.contains("js-ajax-form")) return;
++      e.preventDefault();
++
++      if (form.classList.contains("js-confirm-delete")) {
++        const message = form.dataset.confirm || "Are you sure?";
++        if (!window.confirm(message)) return;
++      }
++
++      try {
++        const res = await fetch(form.action, {
++          method: "POST",
++          headers: { "X-Requested-With": "XMLHttpRequest" },
++          body: new FormData(form),
++        });
++        if (!res.ok) throw new Error(`Request failed: ${res.status}`);
++        // Refresh the grid with whatever filters are currently active
++        // rather than hand-patching the DOM, so it can never drift out of
++        // sync with the server's filtered/sorted view.
++        loadTasks(paramsFromForm(), false);
++      } catch (err) {
++        console.error("Task action failed:", err);
++        alert("Something went wrong. Please try again.");
++      }
+     });
+   }
++
++  // ---------------------------------------------------------------------
++  // Same confirm-before-delete pattern for pages without the AJAX grid
++  // (e.g. Categories page), where forms submit normally.
++  // ---------------------------------------------------------------------
++  document.querySelectorAll(".js-confirm-delete:not(.js-ajax-form)").forEach((form) => {
++    form.addEventListener("submit", function (e) {
++      const message = form.dataset.confirm || "Are you sure?";
++      if (!window.confirm(message)) {
++        e.preventDefault();
++      }
++    });
++  });
+ });
+diff --git a/backend/templates/429.html b/backend/templates/429.html
+new file mode 100644
+index 0000000..56870c4
+--- /dev/null
++++ b/backend/templates/429.html
+@@ -0,0 +1,9 @@
++{% extends "base.html" %}
++{% block title %}Too Many Requests{% endblock %}
++{% block content %}
++<div class="empty-state">
++  <h1>429</h1>
++  <p>Too many attempts. Please wait a bit and try again.</p>
++  <a href="{{ url_for('auth.login') }}" class="btn btn-primary">Back to Login</a>
++</div>
++{% endblock %}
+diff --git a/backend/templates/_macros.html b/backend/templates/_macros.html
+new file mode 100644
+index 0000000..d4caebf
+--- /dev/null
++++ b/backend/templates/_macros.html
+@@ -0,0 +1,9 @@
++{# Shared field-error rendering. Previously this exact block was copy-pasted
++   in login.html, register.html, tasks/form.html and tasks/categories.html --
++   any future tweak (e.g. adding an icon, an aria-live region) would have
++   needed four separate edits and would have drifted eventually. #}
++{% macro field_errors(field) %}
++  {% for error in field.errors %}
++    <span class="field-error" role="alert">{{ error }}</span>
++  {% endfor %}
++{% endmacro %}
+diff --git a/backend/templates/auth/login.html b/backend/templates/auth/login.html
+index f4691a3..7c2ba83 100644
+--- a/backend/templates/auth/login.html
++++ b/backend/templates/auth/login.html
+@@ -1,4 +1,5 @@
+ {% extends "base.html" %}
++{% from "_macros.html" import field_errors %}
+ {% block title %}Login{% endblock %}
+ {% block content %}
+ <div class="auth-wrap">
+@@ -10,12 +11,12 @@
+       <div class="form-group">
+         {{ form.email.label }}
+         {{ form.email(class_="form-control", placeholder="you@example.com") }}
+-        {% for error in form.email.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.email) }}
+       </div>
+       <div class="form-group">
+         {{ form.password.label }}
+         {{ form.password(class_="form-control", placeholder="••••••••") }}
+-        {% for error in form.password.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.password) }}
+       </div>
+       <div class="form-check">
+         {{ form.remember() }} {{ form.remember.label }}
+diff --git a/backend/templates/auth/register.html b/backend/templates/auth/register.html
+index f3b98ad..61a2fc1 100644
+--- a/backend/templates/auth/register.html
++++ b/backend/templates/auth/register.html
+@@ -1,4 +1,5 @@
+ {% extends "base.html" %}
++{% from "_macros.html" import field_errors %}
+ {% block title %}Register{% endblock %}
+ {% block content %}
+ <div class="auth-wrap">
+@@ -10,22 +11,22 @@
+       <div class="form-group">
+         {{ form.username.label }}
+         {{ form.username(class_="form-control", placeholder="john_doe") }}
+-        {% for error in form.username.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.username) }}
+       </div>
+       <div class="form-group">
+         {{ form.email.label }}
+         {{ form.email(class_="form-control", placeholder="you@example.com") }}
+-        {% for error in form.email.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.email) }}
+       </div>
+       <div class="form-group">
+         {{ form.password.label }}
+         {{ form.password(class_="form-control", placeholder="At least 6 characters") }}
+-        {% for error in form.password.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.password) }}
+       </div>
+       <div class="form-group">
+         {{ form.confirm_password.label }}
+         {{ form.confirm_password(class_="form-control", placeholder="Repeat password") }}
+-        {% for error in form.confirm_password.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.confirm_password) }}
+       </div>
+       {{ form.submit(class_="btn btn-primary btn-block") }}
+     </form>
+diff --git a/backend/templates/tasks/_task_grid.html b/backend/templates/tasks/_task_grid.html
+new file mode 100644
+index 0000000..42068c8
+--- /dev/null
++++ b/backend/templates/tasks/_task_grid.html
+@@ -0,0 +1,42 @@
++{#
++  Extracted from tasks/list.html so both the normal server-rendered page
++  AND the AJAX filter endpoint (routes/tasks.py: search_tasks_ajax) render
++  from this single template. One source of truth for the markup, and
++  Jinja's autoescaping protects task titles/descriptions here exactly the
++  same way whether this is the first page load or a live filter refresh.
++#}
++{% if tasks %}
++  <div class="task-grid">
++    {% for task in tasks %}
++    <div class="task-card {{ 'task-done' if task.is_completed else '' }}">
++      <div class="task-card-top">
++        <h3>{{ task.title }}</h3>
++        <span class="priority priority-{{ task.priority|lower }}">{{ task.priority }}</span>
++      </div>
++      {% if task.description %}<p class="task-desc">{{ task.description }}</p>{% endif %}
++      <div class="task-meta">
++        {% if task.category %}<span class="badge" style="background: {{ task.category.color }};">{{ task.category.name }}</span>{% endif %}
++        {% if task.due_date %}<span class="due-date">📅 {{ task.due_date.strftime('%d %b %Y') }}</span>{% endif %}
++      </div>
++      <div class="task-actions">
++        <form method="POST" action="{{ url_for('tasks.toggle_task', task_id=task.id) }}" class="inline-form js-ajax-form">
++          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
++          <button type="submit" class="btn btn-sm {{ 'btn-outline' if task.is_completed else 'btn-success' }}">
++            {{ '↺ Undo' if task.is_completed else '✓ Complete' }}
++          </button>
++        </form>
++        <a href="{{ url_for('tasks.edit_task', task_id=task.id) }}" class="btn btn-sm btn-outline">Edit</a>
++        <form method="POST" action="{{ url_for('tasks.delete_task', task_id=task.id) }}" class="inline-form js-ajax-form js-confirm-delete" data-confirm="Delete this task?">
++          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
++          <button type="submit" class="btn btn-sm btn-danger">Delete</button>
++        </form>
++      </div>
++    </div>
++    {% endfor %}
++  </div>
++{% else %}
++  <div class="empty-state">
++    <p>No tasks found.</p>
++    <a href="{{ url_for('tasks.create_task') }}" class="btn btn-primary">+ New Task</a>
++  </div>
++{% endif %}
+diff --git a/backend/templates/tasks/categories.html b/backend/templates/tasks/categories.html
+index 69e3f46..27cd58a 100644
+--- a/backend/templates/tasks/categories.html
++++ b/backend/templates/tasks/categories.html
+@@ -1,4 +1,5 @@
+ {% extends "base.html" %}
++{% from "_macros.html" import field_errors %}
+ {% block title %}Categories{% endblock %}
+ {% block content %}
+ <div class="page-header">
+@@ -10,12 +11,13 @@
+     {{ form.hidden_tag() }}
+     <div class="form-group">
+       {{ form.name.label }}
+-      {{ form.name(class_="form-control", placeholder="e.g. Homework") }}
+-      {% for error in form.name.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++      {{ form.name(class_="form-control", placeholder="e.g. Homework", maxlength="50") }}
++      {{ field_errors(form.name) }}
+     </div>
+     <div class="form-group">
+       {{ form.color.label }}
+       {{ form.color(class_="form-control", type="color", value="#6366f1") }}
++      {{ field_errors(form.color) }}
+     </div>
+     {{ form.submit(class_="btn btn-primary") }}
+   </form>
+@@ -28,7 +30,8 @@
+       {% for cat in categories %}
+       <div class="category-chip" style="background: {{ cat.color }};">
+         {{ cat.name }}
+-        <form method="POST" action="{{ url_for('tasks.delete_category', cat_id=cat.id) }}" class="inline-form" onsubmit="return confirm('Delete this category?');">
++        <form method="POST" action="{{ url_for('tasks.delete_category', cat_id=cat.id) }}" class="inline-form js-confirm-delete" data-confirm="Delete this category? Tasks in it will lose their category, not be deleted.">
++          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+           <button type="submit" class="chip-remove">&times;</button>
+         </form>
+       </div>
+diff --git a/backend/templates/tasks/form.html b/backend/templates/tasks/form.html
+index 041a118..d50ea41 100644
+--- a/backend/templates/tasks/form.html
++++ b/backend/templates/tasks/form.html
+@@ -1,4 +1,5 @@
+ {% extends "base.html" %}
++{% from "_macros.html" import field_errors %}
+ {% block title %}{{ 'Edit Task' if mode == 'edit' else 'New Task' }}{% endblock %}
+ {% block content %}
+ <div class="page-header">
+@@ -9,19 +10,19 @@
+     {{ form.hidden_tag() }}
+     <div class="form-group">
+       {{ form.title.label }}
+-      {{ form.title(class_="form-control", placeholder="e.g. Finish Math Assignment") }}
+-      {% for error in form.title.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++      {{ form.title(class_="form-control", placeholder="e.g. Finish Math Assignment", maxlength="150") }}
++      {{ field_errors(form.title) }}
+     </div>
+     <div class="form-group">
+       {{ form.description.label }}
+-      {{ form.description(class_="form-control", rows="4", placeholder="Optional details...") }}
+-      {% for error in form.description.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++      {{ form.description(class_="form-control", rows="4", placeholder="Optional details...", maxlength="1000") }}
++      {{ field_errors(form.description) }}
+     </div>
+     <div class="form-row">
+       <div class="form-group">
+         {{ form.due_date.label }}
+         {{ form.due_date(class_="form-control") }}
+-        {% for error in form.due_date.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
++        {{ field_errors(form.due_date) }}
+       </div>
+       <div class="form-group">
+         {{ form.priority.label }}
+diff --git a/backend/templates/tasks/list.html b/backend/templates/tasks/list.html
+index 007fa60..c39761b 100644
+--- a/backend/templates/tasks/list.html
++++ b/backend/templates/tasks/list.html
+@@ -6,8 +6,15 @@
+   <a href="{{ url_for('tasks.create_task') }}" class="btn btn-primary">+ New Task</a>
+ </div>
+ 
+-<form method="GET" class="filter-bar">
+-  <input type="text" name="q" id="searchInput" value="{{ search }}" placeholder="Search tasks..." class="form-control search-input">
++{#
++  method="GET" is kept deliberately so this form works perfectly with
++  JavaScript disabled (a normal page reload with query params). When JS is
++  available, main.js intercepts submit/input/change on this form and fetches
++  tasks/search instead, so filtering feels instant and never loses scroll
++  position or the search box's focus like the old version did.
++#}
++<form method="GET" id="filterForm" class="filter-bar" data-ajax-url="{{ url_for('tasks.search_tasks_ajax') }}">
++  <input type="text" name="q" id="searchInput" value="{{ search }}" placeholder="Search tasks..." class="form-control search-input" autocomplete="off">
+   <select name="category" class="form-control">
+     <option value="0">All Categories</option>
+     {% for cat in categories %}
+@@ -22,39 +29,7 @@
+   <button type="submit" class="btn btn-secondary">Filter</button>
+ </form>
+ 
+-<div id="taskResults">
+-  {% if tasks %}
+-    <div class="task-grid">
+-      {% for task in tasks %}
+-      <div class="task-card {{ 'task-done' if task.is_completed else '' }}">
+-        <div class="task-card-top">
+-          <h3>{{ task.title }}</h3>
+-          <span class="priority priority-{{ task.priority|lower }}">{{ task.priority }}</span>
+-        </div>
+-        {% if task.description %}<p class="task-desc">{{ task.description }}</p>{% endif %}
+-        <div class="task-meta">
+-          {% if task.category %}<span class="badge" style="background: {{ task.category.color }};">{{ task.category.name }}</span>{% endif %}
+-          {% if task.due_date %}<span class="due-date">📅 {{ task.due_date.strftime('%d %b %Y') }}</span>{% endif %}
+-        </div>
+-        <div class="task-actions">
+-          <form method="POST" action="{{ url_for('tasks.toggle_task', task_id=task.id) }}" class="inline-form">
+-            <button type="submit" class="btn btn-sm {{ 'btn-outline' if task.is_completed else 'btn-success' }}">
+-              {{ '↺ Undo' if task.is_completed else '✓ Complete' }}
+-            </button>
+-          </form>
+-          <a href="{{ url_for('tasks.edit_task', task_id=task.id) }}" class="btn btn-sm btn-outline">Edit</a>
+-          <form method="POST" action="{{ url_for('tasks.delete_task', task_id=task.id) }}" class="inline-form" onsubmit="return confirm('Delete this task?');">
+-            <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+-          </form>
+-        </div>
+-      </div>
+-      {% endfor %}
+-    </div>
+-  {% else %}
+-    <div class="empty-state">
+-      <p>No tasks found.</p>
+-      <a href="{{ url_for('tasks.create_task') }}" class="btn btn-primary">+ New Task</a>
+-    </div>
+-  {% endif %}
++<div id="taskResults" aria-live="polite">
++  {% include "tasks/_task_grid.html" %}
+ </div>
+ {% endblock %}
+diff --git a/docker-compose.yml b/docker-compose.yml
+index d8c9c0c..0b6b042 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -6,6 +6,8 @@ services:
+     environment:
+       - SECRET_KEY=${SECRET_KEY:-change-this-secret-key-in-production}
+       - DATABASE_URL=sqlite:////app/instance/app.db
++      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
++      - FLASK_DEBUG=${FLASK_DEBUG:-false}
+     volumes:
+       - sqlite_data:/app/instance
+     expose:

@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_macros.html" import field_errors %}
 {% block title %}Login{% endblock %}
 {% block content %}
 <div class="auth-wrap">
@@ -10,12 +11,12 @@
       <div class="form-group">
         {{ form.email.label }}
         {{ form.email(class_="form-control", placeholder="you@example.com") }}
-        {% for error in form.email.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
+        {{ field_errors(form.email) }}
       </div>
       <div class="form-group">
         {{ form.password.label }}
         {{ form.password(class_="form-control", placeholder="••••••••") }}
-        {% for error in form.password.errors %}<span class="field-error">{{ error }}</span>{% endfor %}
+        {{ field_errors(form.password) }}
       </div>
       <div class="form-check">
         {{ form.remember() }} {{ form.remember.label }}

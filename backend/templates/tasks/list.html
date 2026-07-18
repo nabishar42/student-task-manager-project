@@ -6,8 +6,15 @@
   <a href="{{ url_for('tasks.create_task') }}" class="btn btn-primary">+ New Task</a>
 </div>
 
-<form method="GET" class="filter-bar">
-  <input type="text" name="q" id="searchInput" value="{{ search }}" placeholder="Search tasks..." class="form-control search-input">
+{#
+  method="GET" is kept deliberately so this form works perfectly with
+  JavaScript disabled (a normal page reload with query params). When JS is
+  available, main.js intercepts submit/input/change on this form and fetches
+  tasks/search instead, so filtering feels instant and never loses scroll
+  position or the search box's focus like the old version did.
+#}
+<form method="GET" id="filterForm" class="filter-bar" data-ajax-url="{{ url_for('tasks.search_tasks_ajax') }}">
+  <input type="text" name="q" id="searchInput" value="{{ search }}" placeholder="Search tasks..." class="form-control search-input" autocomplete="off">
   <select name="category" class="form-control">
     <option value="0">All Categories</option>
     {% for cat in categories %}
@@ -22,39 +29,7 @@
   <button type="submit" class="btn btn-secondary">Filter</button>
 </form>
 
-<div id="taskResults">
-  {% if tasks %}
-    <div class="task-grid">
-      {% for task in tasks %}
-      <div class="task-card {{ 'task-done' if task.is_completed else '' }}">
-        <div class="task-card-top">
-          <h3>{{ task.title }}</h3>
-          <span class="priority priority-{{ task.priority|lower }}">{{ task.priority }}</span>
-        </div>
-        {% if task.description %}<p class="task-desc">{{ task.description }}</p>{% endif %}
-        <div class="task-meta">
-          {% if task.category %}<span class="badge" style="background: {{ task.category.color }};">{{ task.category.name }}</span>{% endif %}
-          {% if task.due_date %}<span class="due-date">📅 {{ task.due_date.strftime('%d %b %Y') }}</span>{% endif %}
-        </div>
-        <div class="task-actions">
-          <form method="POST" action="{{ url_for('tasks.toggle_task', task_id=task.id) }}" class="inline-form">
-            <button type="submit" class="btn btn-sm {{ 'btn-outline' if task.is_completed else 'btn-success' }}">
-              {{ '↺ Undo' if task.is_completed else '✓ Complete' }}
-            </button>
-          </form>
-          <a href="{{ url_for('tasks.edit_task', task_id=task.id) }}" class="btn btn-sm btn-outline">Edit</a>
-          <form method="POST" action="{{ url_for('tasks.delete_task', task_id=task.id) }}" class="inline-form" onsubmit="return confirm('Delete this task?');">
-            <button type="submit" class="btn btn-sm btn-danger">Delete</button>
-          </form>
-        </div>
-      </div>
-      {% endfor %}
-    </div>
-  {% else %}
-    <div class="empty-state">
-      <p>No tasks found.</p>
-      <a href="{{ url_for('tasks.create_task') }}" class="btn btn-primary">+ New Task</a>
-    </div>
-  {% endif %}
+<div id="taskResults" aria-live="polite">
+  {% include "tasks/_task_grid.html" %}
 </div>
 {% endblock %}

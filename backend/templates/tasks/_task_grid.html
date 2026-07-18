@@ -1,0 +1,42 @@
+{#
+  Extracted from tasks/list.html so both the normal server-rendered page
+  AND the AJAX filter endpoint (routes/tasks.py: search_tasks_ajax) render
+  from this single template. One source of truth for the markup, and
+  Jinja's autoescaping protects task titles/descriptions here exactly the
+  same way whether this is the first page load or a live filter refresh.
+#}
+{% if tasks %}
+  <div class="task-grid">
+    {% for task in tasks %}
+    <div class="task-card {{ 'task-done' if task.is_completed else '' }}">
+      <div class="task-card-top">
+        <h3>{{ task.title }}</h3>
+        <span class="priority priority-{{ task.priority|lower }}">{{ task.priority }}</span>
+      </div>
+      {% if task.description %}<p class="task-desc">{{ task.description }}</p>{% endif %}
+      <div class="task-meta">
+        {% if task.category %}<span class="badge" style="background: {{ task.category.color }};">{{ task.category.name }}</span>{% endif %}
+        {% if task.due_date %}<span class="due-date">📅 {{ task.due_date.strftime('%d %b %Y') }}</span>{% endif %}
+      </div>
+      <div class="task-actions">
+        <form method="POST" action="{{ url_for('tasks.toggle_task', task_id=task.id) }}" class="inline-form js-ajax-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-sm {{ 'btn-outline' if task.is_completed else 'btn-success' }}">
+            {{ '↺ Undo' if task.is_completed else '✓ Complete' }}
+          </button>
+        </form>
+        <a href="{{ url_for('tasks.edit_task', task_id=task.id) }}" class="btn btn-sm btn-outline">Edit</a>
+        <form method="POST" action="{{ url_for('tasks.delete_task', task_id=task.id) }}" class="inline-form js-ajax-form js-confirm-delete" data-confirm="Delete this task?">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="btn btn-sm btn-danger">Delete</button>
+        </form>
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+{% else %}
+  <div class="empty-state">
+    <p>No tasks found.</p>
+    <a href="{{ url_for('tasks.create_task') }}" class="btn btn-primary">+ New Task</a>
+  </div>
+{% endif %}

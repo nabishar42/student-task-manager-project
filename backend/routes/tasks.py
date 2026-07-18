@@ -13,13 +13,11 @@ def _category_choices():
     return [(0, "-- No Category --")] + [(c.id, c.name) for c in cats]
 
 
-@tasks_bp.route("/tasks")
-@login_required
-def list_tasks():
-    search = request.args.get("q", "").strip()
-    category_id = request.args.get("category", type=int)
-    status = request.args.get("status", "")
-
+def _filtered_tasks(search, category_id, status):
+    """Shared filter/sort logic used by both the normal page load and the
+    AJAX partial below, so the two can never drift out of sync (previously
+    the AJAX route had its own separate, incomplete copy of this logic and
+    wasn't even wired up to the frontend)."""
     query = Task.query.filter_by(user_id=current_user.id)
 
     if search:
@@ -33,7 +31,17 @@ def list_tasks():
     elif status == "pending":
         query = query.filter_by(is_completed=False)
 
-    task_list = query.order_by(Task.due_date.is_(None), Task.due_date.asc(), Task.created_at.desc()).all()
+    return query.order_by(Task.due_date.is_(None), Task.due_date.asc(), Task.created_at.desc()).all()
+
+
+@tasks_bp.route("/tasks")
+@login_required
+def list_tasks():
+    search = request.args.get("q", "").strip()
+    category_id = request.args.get("category", type=int)
+    status = request.args.get("status", "")
+
+    task_list = _filtered_tasks(search, category_id, status)
     categories = Category.query.filter_by(user_id=current_user.id).order_by(Category.name).all()
 
     return render_template(
@@ -49,15 +57,18 @@ def list_tasks():
 @tasks_bp.route("/tasks/search")
 @login_required
 def search_tasks_ajax():
-    """AJAX endpoint used by main.js for live search."""
+    """Real AJAX endpoint used by main.js to filter the task list without a
+    full page reload. Returns a rendered HTML fragment (not JSON) so the
+    card markup has exactly one source of truth -- the Jinja partial --
+    instead of duplicating it as a hand-built JS template, which would be
+    an easy way to reintroduce an XSS bug by forgetting to escape a title
+    or description on the client side."""
     search = request.args.get("q", "").strip()
-    query = Task.query.filter_by(user_id=current_user.id)
-    if search:
-        query = query.filter(
-            or_(Task.title.ilike(f"%{search}%"), Task.description.ilike(f"%{search}%"))
-        )
-    results = query.order_by(Task.created_at.desc()).limit(20).all()
-    return jsonify([t.to_dict() for t in results])
+    category_id = request.args.get("category", type=int)
+    status = request.args.get("status", "")
+
+    task_list = _filtered_tasks(search, category_id, status)
+    return render_template("tasks/_task_grid.html", tasks=task_list)
 
 
 @tasks_bp.route("/tasks/new", methods=["GET", "POST"])
@@ -112,6 +123,8 @@ def delete_task(task_id):
     task = Task.query.filter_by(id=task_id, user_id=current_user.id).first_or_404()
     db.session.delete(task)
     db.session.commit()
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"success": True})
     flash("Task deleted.", "info")
     return redirect(url_for("tasks.list_tasks"))
 
@@ -156,5 +169,7 @@ def delete_category(cat_id):
     cat = Category.query.filter_by(id=cat_id, user_id=current_user.id).first_or_404()
     db.session.delete(cat)
     db.session.commit()
+    if request.headers.get("X-Requested-With") == "XMLHttpRequest":
+        return jsonify({"success": True})
     flash("Category deleted.", "info")
     return redirect(url_for("tasks.categories"))

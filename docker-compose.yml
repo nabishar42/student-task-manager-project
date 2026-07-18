@@ -6,6 +6,8 @@ services:
     environment:
       - SECRET_KEY=${SECRET_KEY:-change-this-secret-key-in-production}
       - DATABASE_URL=sqlite:////app/instance/app.db
+      - SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
+      - FLASK_DEBUG=${FLASK_DEBUG:-false}
     volumes:
       - sqlite_data:/app/instance
     expose:

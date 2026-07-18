@@ -1,0 +1,9 @@
+{# Shared field-error rendering. Previously this exact block was copy-pasted
+   in login.html, register.html, tasks/form.html and tasks/categories.html --
+   any future tweak (e.g. adding an icon, an aria-live region) would have
+   needed four separate edits and would have drifted eventually. #}
+{% macro field_errors(field) %}
+  {% for error in field.errors %}
+    <span class="field-error" role="alert">{{ error }}</span>
+  {% endfor %}
+{% endmacro %}
